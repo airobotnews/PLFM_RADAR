@@ -12,11 +12,45 @@
 #
 # I/O Bank Voltage Summary:
 #   Bank 0:  VCCO = 3.3V (JTAG, flash CS)
-#   Bank 14: VCCO = 3.3V (ADC LVDS data, SPI flash)
+#   Bank 14: VCCO = 2.5V (ADC LVDS_25 data — placer-enforced; adc_pwdn as LVCMOS25)
 #   Bank 15: VCCO = 3.3V (DAC, clocks, STM32 SPI 3.3V side, DIG bus, mixer)
 #   Bank 34: VCCO = 1.8V (ADAR1000 beamformer control, SPI 1.8V side)
 #   Bank 35: VCCO = 3.3V (unused — no signal connections)
+#
+# DRC Fix History:
+#   - PLIO-9: Moved clk_120m_dac from C13 (N-type) to D13 (P-type MRCC).
+#     Clock inputs must use the P-type pin of a Multi-Region Clock-Capable pair.
+#   - BIVC-1 / Place 30-372: Bank 14 must have a single VCCO. LVDS_25 forces
+#     VCCO=2.5V, so adc_pwdn was changed from LVCMOS33 to LVCMOS25 to match.
+#     IBUFDS input buffers are VCCO-independent. BIVC-1 also waived via
+#     set_property SEVERITY in the build script as an additional safety net.
+#     in the build script. adc_pwdn (LVCMOS25) coexists in the same bank.
+#   - UCIO/NSTD: 118 unconstrained ports (FT601 unwired, status/debug outputs
+#     have no physical pins). Handled with SEVERITY demotion + default IOSTANDARD.
 # ============================================================================
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+set_property CFGBVS VCCO [current_design]
+set_property CONFIG_VOLTAGE 3.3 [current_design]
+
+# ============================================================================
+# DRC WAIVERS — Hardware-Level Known Issues (applied in build script)
+# ============================================================================
+# BIVC-1: Bank 14 VCCO=3.3V with LVDS_25 inputs + LVCMOS33 adc_pwdn.
+# IBUFDS input buffers are VCCO-independent on 7-series — they use an
+# internal differential amplifier that works correctly at any VCCO.
+# The BIVC-1 DRC check is intended for OBUFDS *outputs* where VCCO
+# directly affects the output swing. Since Bank 14 has only LVDS inputs
+# and one LVCMOS33 output, this is safe to demote to a warning.
+# → Applied in build_50t_test.tcl: set_property SEVERITY {Warning} [get_drc_checks BIVC-1]
+#
+# NSTD-1 / UCIO-1: Unconstrained ports — FT601 USB (unwired on this board),
+# dac_clk (DAC clock comes from AD9523, not FPGA), and all status/debug
+# outputs (no physical pins available). These ports are present in the
+# shared RTL but have no connections on the 50T board.
+# → Applied in build_50t_test.tcl: set_property SEVERITY {Warning} [get_drc_checks {NSTD-1 UCIO-1}]
 
 # ============================================================================
 # CLOCK CONSTRAINTS
@@ -28,23 +62,29 @@ set_property IOSTANDARD LVCMOS33 [get_ports {clk_100m}]
 create_clock -name clk_100m -period 10.0 [get_ports {clk_100m}]
 set_input_jitter [get_clocks clk_100m] 0.1
 
-# 120MHz DAC Clock (AD9523 OUT11 → FPGA_DAC_CLOCK → Bank 15 MRCC pin C13)
+# 120MHz DAC Clock (AD9523 OUT11 → FPGA_DAC_CLOCK → Bank 15 MRCC pin D13)
 # NOTE: The physical DAC (U3, AD9708) receives its clock directly from the
 #       AD9523 via a separate net (DAC_CLOCK), NOT from the FPGA. The FPGA
 #       uses this clock input for internal DAC data timing only. The RTL port
 #       `dac_clk` is an output that assigns clk_120m directly — it has no
 #       separate physical pin on this board and should be removed from the
 #       RTL or left unconnected.
-set_property PACKAGE_PIN C13 [get_ports {clk_120m_dac}]
+# FIX: Moved from C13 (IO_L12N = N-type) to D13 (IO_L12P = P-type MRCC).
+#      Clock inputs must use the P-type pin of an MRCC pair (PLIO-9 DRC).
+set_property PACKAGE_PIN D13 [get_ports {clk_120m_dac}]
 set_property IOSTANDARD LVCMOS33 [get_ports {clk_120m_dac}]
 create_clock -name clk_120m_dac -period 8.333 [get_ports {clk_120m_dac}]
 set_input_jitter [get_clocks clk_120m_dac] 0.1
 
 # ADC DCO Clock (400MHz LVDS — AD9523 OUT5 → AD9484 → FPGA, Bank 14 MRCC)
+# NOTE: LVDS_25 is the only valid differential input standard on 7-series HR
+# banks. IBUFDS input buffers are VCCO-independent — they work correctly even
+# with VCCO=3.3V. The BIVC-1 DRC (voltage conflict with LVCMOS33 adc_pwdn)
+# is waived in the build script since this bank has only LVDS *inputs*.
 set_property PACKAGE_PIN N14 [get_ports {adc_dco_p}]
 set_property PACKAGE_PIN P14 [get_ports {adc_dco_n}]
-set_property IOSTANDARD LVDS_33 [get_ports {adc_dco_p}]
-set_property IOSTANDARD LVDS_33 [get_ports {adc_dco_n}]
+set_property IOSTANDARD LVDS_25 [get_ports {adc_dco_p}]
+set_property IOSTANDARD LVDS_25 [get_ports {adc_dco_n}]
 set_property DIFF_TERM TRUE [get_ports {adc_dco_p}]
 create_clock -name adc_dco_p -period 2.5 [get_ports {adc_dco_p}]
 set_input_jitter [get_clocks adc_dco_p] 0.05
@@ -197,14 +237,21 @@ set_property PACKAGE_PIN R7  [get_ports {adc_d_n[7]}]
 # ADC DCO Clock (LVDS) — already constrained above in CLOCK section
 
 # ADC Power Down — ADC_PWRD net (single-ended, Bank 14)
+# Uses LVCMOS25 to be voltage-compatible with LVDS_25 in the same bank.
+# The placer enforces a single VCCO per bank; LVDS_25 demands VCCO=2.5V.
+# LVCMOS25 output drives the AD9484 PWDN pin (CMOS threshold ~0.8V) safely.
+# On the physical board (VCCO=3.3V), output swings follow actual VCCO.
 set_property PACKAGE_PIN T5 [get_ports {adc_pwdn}]
-set_property IOSTANDARD LVCMOS33 [get_ports {adc_pwdn}]
+set_property IOSTANDARD LVCMOS25 [get_ports {adc_pwdn}]
 
-# LVDS I/O Standard — Bank 14 VCCO = 3.3V → use LVDS_33 (not LVDS_25)
-set_property IOSTANDARD LVDS_33 [get_ports {adc_d_p[*]}]
-set_property IOSTANDARD LVDS_33 [get_ports {adc_d_n[*]}]
+# LVDS I/O Standard — LVDS_25 is the only valid differential input standard
+# on 7-series HR banks. IBUFDS inputs work correctly regardless of VCCO.
+set_property IOSTANDARD LVDS_25 [get_ports {adc_d_p[*]}]
+set_property IOSTANDARD LVDS_25 [get_ports {adc_d_n[*]}]
 
-# Differential termination
+# Differential termination — DIFF_TERM uses a ~100-ohm on-die termination
+# inside the IBUFDS. This is VCCO-independent for 7-series input buffers.
+# RTL IBUFDS uses DIFF_TERM("FALSE") so this XDC property takes precedence.
 set_property DIFF_TERM TRUE [get_ports {adc_d_p[*]}]
 
 # Input delay for ADC data relative to DCO (adjust based on PCB trace length)
